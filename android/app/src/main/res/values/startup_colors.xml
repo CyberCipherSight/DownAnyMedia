@@ -1,2 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources><color name="startup_teal">#006B5E</color></resources>
+<resources>
+    <color name="startup_background">#F4FAF8</color>
+    <color name="startup_foreground">#00796B</color>
+</resources>
