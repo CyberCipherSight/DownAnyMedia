@@ -98,3 +98,7 @@ Remote configuration has **no default endpoint**. Its optional AES-GCM format, b
 Read [CONTRIBUTING.md](CONTRIBUTING.md) for development and bug reports. See [SECURITY.md](SECURITY.md) for handling sensitive reports.
 
 Original project source is available under the [MIT License](LICENSE), using a collective contributor attribution without a personal name or email. Dependencies retain their own licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), particularly before distributing Android packages or bundled media tools.
+
+## Android startup performance
+
+See [startup architecture, measurements, and regression checks](docs/ANDROID_STARTUP.md).

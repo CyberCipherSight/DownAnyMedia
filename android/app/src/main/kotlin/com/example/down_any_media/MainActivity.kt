@@ -11,8 +11,11 @@ import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import org.json.JSONObject
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLException
@@ -31,7 +34,8 @@ class MainActivity : FlutterActivity() {
     private val executor: ExecutorService = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var channel: MethodChannel? = null
-    private var updateAttempted = false
+    private val engineCache by lazy { EngineStartupCache(applicationContext) }
+    private var ffmpegProbeFromDisk = false
     private var lastUpdateStatus = "Not checked"
     private var lastUpdateMessage: String? = null
     private var pendingSharedPayload: Map<String, Any?>? = null
@@ -43,7 +47,6 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        requestNotificationPermissionIfNeeded()
         channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
         channel?.setMethodCallHandler { call, result ->
             when (call.method) {
@@ -53,7 +56,7 @@ class MainActivity : FlutterActivity() {
                     pendingSharedPayload = null
                     result.success(payload)
                 }
-                "getEngineStatus" -> getEngineStatus(result)
+                "getEngineStatus" -> getEngineStatus(call.argument<Boolean>("force") == true, result)
                 "testFFmpeg" -> testFFmpeg(result)
                 "analyzeUrl" -> analyzeUrl(call, result)
                 "startMp3Download" -> startMp3Download(call, result)
@@ -126,6 +129,7 @@ class MainActivity : FlutterActivity() {
             return
         }
 
+        requestNotificationPermissionIfNeeded()
         updateDownloadNotification(
             DownloadForegroundService.ACTION_START,
             processId,
@@ -151,8 +155,24 @@ class MainActivity : FlutterActivity() {
                 ensurePublicDownloadDir(folderName, relativeBaseFolder = relativeBaseFolder)
                 initDownloader(applicationContext)
                 updateYoutubeDLIfNeeded(processId)
+                // Public Pinterest pins can fail in yt-dlp's PinResource extractor with 404.
+                // Resolve direct video media via Pinterest's public metadata endpoint first.
+                val pinterestMedia = PinterestMediaResolver.resolve(url)
+                // Pinterest story pins may expose only HLS with *separate* audio and
+                // video representations. Passing a bare .m3u8 into the generic
+                // extractor and forcing `best` loses the format pair and fails.
+                // Retain the original pin URL so yt-dlp's Pinterest extractor can
+                // choose and merge the correct video+audio tracks.
+                val pinterestHls = pinterestMedia?.url?.substringBefore('?')
+                    ?.endsWith(".m3u8", ignoreCase = true) == true
+                val effectiveUrl = if (pinterestHls) url else pinterestMedia?.url ?: url
+                if (pinterestMedia != null) {
+                    sendProgress(processId, 0f, if (pinterestHls) {
+                        "Pinterest HLS video and audio streams detected."
+                    } else "Pinterest video link resolved.")
+                }
                 if (isVideo) {
-                    ffmpegDiagnostic = resolveFFmpegPath()
+                    ffmpegDiagnostic = resolveFFmpegPath(force = ffmpegProbeFromDisk)
                 }
 
                 val outputName = if (outputBaseName.isNullOrBlank()) {
@@ -175,14 +195,27 @@ class MainActivity : FlutterActivity() {
                             "Downloading the best available video.",
                         )
                     }
-                    val attempts = videoFormatAttempts(videoFormatSelector, diagnostic?.available == true)
+                    val attempts = if (pinterestHls) {
+                        if (diagnostic?.available == true) {
+                            listOf(
+                                VideoAttempt("bv*+ba/best", true, "Pinterest HLS video + audio merge"),
+                                VideoAttempt("bv", false, "Pinterest HLS video only (no audio)"),
+                            )
+                        } else {
+                            listOf(VideoAttempt("bv", false, "Pinterest HLS video only; FFmpeg unavailable"))
+                        }
+                    } else if (pinterestMedia != null) {
+                        listOf(VideoAttempt("best", false, "Pinterest direct MP4 video"))
+                    } else {
+                        videoFormatAttempts(videoFormatSelector, diagnostic?.available == true)
+                    }
                     for ((attemptIndex, attempt) in attempts.withIndex()) {
                         selectedFormat = attempt.format ?: "yt-dlp default"
                         fallbackAttempted = fallbackAttempted || attemptIndex > 0
                         fallbackStepsTried.add(attempt.label)
                         try {
                             val request = buildDownloadRequest(
-                                url = url,
+                                url = effectiveUrl,
                                 outputPath = File(workDir, outputName).absolutePath,
                                 isVideo = true,
                                 videoFormat = attempt.format,
@@ -232,7 +265,7 @@ class MainActivity : FlutterActivity() {
                     }
                 } else {
                     val request = buildDownloadRequest(
-                        url = url,
+                        url = effectiveUrl,
                         outputPath = File(workDir, outputName).absolutePath,
                         isVideo = false,
                         videoFormat = null,
@@ -301,6 +334,9 @@ class MainActivity : FlutterActivity() {
                     val warnings = mutableListOf<String>()
                     if (isVideo && ffmpegDiagnostic?.available != true) {
                         warnings.add("Video saved using the best available format.")
+                    }
+                    if (isVideo && pinterestHls && selectedFormat == "bv") {
+                        warnings.add("Pinterest HLS video saved without audio because merging was unavailable.")
                     }
                     if (isVideo && videoQuality in setOf("p1080", "p720", "p480")) {
                         warnings.add(if (fallbackAttempted) {
@@ -416,22 +452,63 @@ class MainActivity : FlutterActivity() {
         executor.execute {
             try {
                 initDownloader(applicationContext)
-                val request = YoutubeDLRequest(url)
-                request.addOption("--dump-single-json")
-                request.addOption("--flat-playlist")
-                request.addOption("--skip-download")
-                request.addOption("--no-warnings")
-                val response = YoutubeDL.getInstance().execute(request)
+                // Use the installed extractor immediately. If it fails, update
+                // on demand (rate limited across app restarts) and retry once.
+                fun extract() = YoutubeDL.getInstance().execute(YoutubeDLRequest(url).apply {
+                    addOption("--dump-single-json")
+                    addOption("--flat-playlist")
+                    addOption("--skip-download")
+                    addOption("--no-warnings")
+                })
+                val response = try {
+                    extract()
+                } catch (error: Exception) {
+                    if (updateYoutubeDLIfNeeded("url_analysis")) extract() else throw error
+                }
                 if (response.exitCode == 0 && response.out.isNotBlank()) {
                     postSuccess(result, mapOf("status" to "ok", "json" to response.out))
                 } else {
                     val message = response.err.ifBlank { "Unsupported URL or playlist." }
-                    postSuccess(result, mapOf("status" to "error", "error" to message))
+                    val pinterest = PinterestMediaResolver.resolve(url)
+                    if (pinterest != null) {
+                        postSuccess(result, pinterestAnalysisResult(pinterest))
+                    } else {
+                        postSuccess(result, mapOf("status" to "error", "error" to explainPinterestMetadataFailure(url, message)))
+                    }
                 }
             } catch (error: Throwable) {
-                postSuccess(result, mapOf("status" to "error", "error" to readableError(error)))
+                val pinterest = PinterestMediaResolver.resolve(url)
+                if (pinterest != null) {
+                    postSuccess(result, pinterestAnalysisResult(pinterest))
+                } else {
+                    postSuccess(result, mapOf("status" to "error", "error" to explainPinterestMetadataFailure(url, readableError(error))))
+                }
             }
         }
+    }
+
+    private fun pinterestAnalysisResult(media: PinterestMedia): Map<String, Any> {
+        val json = JSONObject()
+            .put("id", media.id)
+            .put("title", media.title)
+            .put("ext", "mp4")
+            .put("webpage_url", "https://www.pinterest.com/pin/${media.id}/")
+            .put("url", media.url)
+            .toString()
+        return mapOf("status" to "ok", "json" to json)
+    }
+
+    private fun explainPinterestMetadataFailure(url: String, detail: String): String {
+        val host = Uri.parse(url).host.orEmpty().lowercase()
+        val isPinterest = host == "pin.it" || host == "pinterest.com" || host.endsWith(".pinterest.com")
+        val isMetadataError = detail.contains("JSON metadata", ignoreCase = true) &&
+            (detail.contains("HTTP Error 403", ignoreCase = true) ||
+             detail.contains("HTTP Error 404", ignoreCase = true))
+        return if (isPinterest && isMetadataError) {
+            "Pinterest is rejecting the video metadata request (HTTP 403/404). " +
+                "This is a Pinterest extractor/server restriction, not an FFmpeg failure. " +
+                "Try another public pin or the direct video link. Details: $detail"
+        } else detail
     }
 
     private fun buildDownloadRequest(
@@ -490,12 +567,23 @@ class MainActivity : FlutterActivity() {
         return attempts.distinctBy { "${it.format}:${it.requiresFFmpeg}" }
     }
 
-    private fun getEngineStatus(result: MethodChannel.Result) {
+    private fun getEngineStatus(force: Boolean, result: MethodChannel.Result) {
         executor.execute {
+            val started = SystemClock.elapsedRealtime()
+            fun progress(value: Double?, message: String) {
+                mainHandler.post {
+                    channel?.invokeMethod("engineStartupProgress", mapOf("progress" to value, "message" to message))
+                }
+            }
             try {
-                initDownloader(applicationContext)
+                progress(0.08, "Checking installed engine files…")
+                EngineRuntime.initialize(applicationContext, ::progress)
+                if (lastUpdateStatus == "Not checked") lastUpdateStatus = engineCache.updateLabel()
                 val version = YoutubeDL.getInstance().versionName(applicationContext)
-                val ffmpeg = resolveFFmpegPath()
+                progress(0.80, "Checking FFmpeg compatibility…")
+                val ffmpeg = resolveFFmpegPath(force = force)
+                progress(1.0, if (ffmpeg.available) "Engine ready" else "Engine check complete")
+                Log.i("DAMStartup", "engine_ready_ms=${SystemClock.elapsedRealtime() - started} ffmpeg=${ffmpeg.available} cache=$ffmpegProbeFromDisk")
                 postSuccess(
                     result,
                     mapOf(
@@ -518,7 +606,7 @@ class MainActivity : FlutterActivity() {
                     ),
                 )
             } catch (error: Throwable) {
-                android.util.Log.w("DownAnyMedia", "Engine status check failed", error)
+                Log.w("DownAnyMedia", "Engine status check failed", error)
                 postSuccess(
                     result,
                     mapOf(
@@ -741,20 +829,17 @@ class MainActivity : FlutterActivity() {
         return match.value.trimEnd('.', ',', ')', ']', '}', ';')
     }
 
-    @Synchronized
     private fun initDownloader(context: Context) {
-        YoutubeDL.getInstance().init(context)
-        try {
-            FFmpeg.getInstance().init(context)
-        } catch (_: Throwable) {
-            // Video mode resolves and reports FFmpeg failures without blocking yt-dlp.
-        }
+        EngineRuntime.initialize(context)
     }
 
     private fun resolveFFmpegPath(force: Boolean = false): FFmpegDiagnostic {
         if (!force) {
-            lastFFmpegDiagnostic?.let { return it }
+            lastFFmpegDiagnostic?.takeIf { it.available }?.let { return it }
+        } else {
+            engineCache.invalidate()
         }
+        ffmpegProbeFromDisk = false
 
         val failures = mutableListOf<String>()
         try {
@@ -765,7 +850,11 @@ class MainActivity : FlutterActivity() {
 
         val candidates = ffmpegCandidates().distinctBy { it.file.absolutePath }
         for (candidate in candidates) {
-            val test = testFFmpegExecutable(candidate.file)
+            val cached = if (!force) engineCache.read(candidate.file) else null
+            val test = if (cached != null) {
+                ffmpegProbeFromDisk = true
+                FFmpegTestResult(true, cached.version, "Cached: " + cached.message)
+            } else testFFmpegExecutable(candidate.file)
             if (test.available) {
                 val diagnostic = FFmpegDiagnostic(
                     available = true,
@@ -778,6 +867,7 @@ class MainActivity : FlutterActivity() {
                     candidates = candidates.map { "${it.label}: ${it.file.absolutePath}" },
                 )
                 lastFFmpegDiagnostic = diagnostic
+                if (cached == null) engineCache.save(candidate.file, test.version, test.message)
                 return diagnostic
             }
             failures.add("${candidate.label}: ${test.message}")
@@ -793,6 +883,7 @@ class MainActivity : FlutterActivity() {
             videoMergeSupported = false,
             candidates = candidates.map { "${it.label}: ${it.file.absolutePath}" },
         )
+        engineCache.invalidate()
         lastFFmpegDiagnostic = diagnostic
         return diagnostic
     }
@@ -896,9 +987,8 @@ class MainActivity : FlutterActivity() {
     }
 
     @Synchronized
-    private fun updateYoutubeDLIfNeeded(processId: String) {
-        if (updateAttempted) return
-        updateAttempted = true
+    private fun updateYoutubeDLIfNeeded(processId: String): Boolean {
+        if (!engineCache.updateDue()) return false
 
         sendProgress(processId, 0f, "Preparing Download Engine...")
         try {
@@ -912,8 +1002,11 @@ class MainActivity : FlutterActivity() {
                 else -> "Checked"
             }
             lastUpdateMessage = null
+            engineCache.recordUpdate(true)
             sendProgress(processId, 0f, "Download Engine is ready.")
+            return status == YoutubeDL.UpdateStatus.DONE
         } catch (error: Throwable) {
+            engineCache.recordUpdate(false)
             lastUpdateStatus = "Update failed but usable"
             lastUpdateMessage = readableError(error)
             sendProgress(
@@ -921,6 +1014,7 @@ class MainActivity : FlutterActivity() {
                 0f,
                 "Download Engine is using the bundled version.",
             )
+            return false
         }
     }
 

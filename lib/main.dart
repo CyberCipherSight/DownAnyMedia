@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_mobile_ads/google_mobile_ads.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'widgets/engine_startup_panel.dart';
 
 const MethodChannel _androidDownloaderChannel = MethodChannel(
   'down_any_media/android_downloader',
@@ -49,10 +50,11 @@ Future<void> main() async {
       'FFmpeg (GPL-enabled build)',
     ], await rootBundle.loadString('licenses/GPL-3.0.txt'));
   });
-  if (Platform.isAndroid) {
-    await MobileAds.instance.initialize();
-  }
+  final startupClock = Stopwatch()..start();
   runApp(const DownAnyMediaApp());
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    debugPrint('DAMStartup first_frame_ms=${startupClock.elapsedMilliseconds}');
+  });
 }
 
 enum DownloadStage {
@@ -656,6 +658,12 @@ class _DownloaderPageState extends State<DownloaderPage> {
   RewardedAd? _rewardedAd;
   bool _bannerAdLoaded = false;
   bool _rewardedAdLoading = false;
+  bool _adsSdkReady = false;
+  bool _enginePreparing = true;
+  double? _engineStartupProgress;
+  String _engineStartupMessage = 'Loading saved settings…';
+  Future<void>? _engineRefreshInFlight;
+  final Stopwatch _startupClock = Stopwatch()..start();
 
   bool get _isRunning => _downloadProcess != null || _androidProcessId != null;
   bool get _adsSupported => Platform.isAndroid;
@@ -669,11 +677,29 @@ class _DownloaderPageState extends State<DownloaderPage> {
     if (Platform.isAndroid) {
       _androidDownloaderChannel.setMethodCallHandler(_handleAndroidMethodCall);
     }
-    unawaited(_loadInitialState());
-    unawaited(_loadAdState());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_bootstrap());
+    });
+  }
+
+  Future<void> _bootstrap() async {
+    try {
+      await _loadInitialState();
+    } on Object catch (error) {
+      _rememberLog('Saved settings could not be restored: $error');
+    }
+    if (!mounted) return;
+    final engine = _refreshEngineStatus();
     if (Platform.isAndroid) {
       unawaited(_loadInitialSharedContent());
     }
+    await engine;
+    if (!mounted) return;
+    debugPrint(
+      'DAMStartup engine_ready_ms=${_startupClock.elapsedMilliseconds} status=${_engineInfo.status}',
+    );
+    // The ad SDK is not a dependency of the downloader or its first frame.
+    unawaited(_loadAdState());
   }
 
   @override
@@ -691,6 +717,14 @@ class _DownloaderPageState extends State<DownloaderPage> {
 
   Future<void> _loadAdState() async {
     if (!_adsSupported) {
+      return;
+    }
+    try {
+      await MobileAds.instance.initialize();
+      if (!mounted) return;
+      setState(() => _adsSdkReady = true);
+    } on Object catch (error) {
+      _rememberLog('Ad SDK unavailable: $error');
       return;
     }
 
@@ -718,7 +752,7 @@ class _DownloaderPageState extends State<DownloaderPage> {
   }
 
   void _loadBannerAd() {
-    if (!_shouldShowAds || _bannerAd != null) {
+    if (!_adsSdkReady || !_shouldShowAds || _bannerAd != null) {
       return;
     }
 
@@ -759,7 +793,7 @@ class _DownloaderPageState extends State<DownloaderPage> {
   }
 
   Future<void> _showRewardedAdForAdRemoval() async {
-    if (!_adsSupported || _adsHidden || _rewardedAdLoading) {
+    if (!_adsSupported || !_adsSdkReady || _adsHidden || _rewardedAdLoading) {
       return;
     }
 
@@ -986,21 +1020,38 @@ class _DownloaderPageState extends State<DownloaderPage> {
         }
       }
     });
-    await _refreshEngineStatus();
   }
 
-  Future<void> _refreshEngineStatus() async {
-    setState(() => _engineInfo = EngineInfo.initial());
+  Future<void> _refreshEngineStatus({bool force = false}) {
+    if (_engineRefreshInFlight != null) return _engineRefreshInFlight!;
+    final future = _performEngineRefresh(force: force);
+    _engineRefreshInFlight = future;
+    return future.whenComplete(() => _engineRefreshInFlight = null);
+  }
+
+  Future<void> _performEngineRefresh({required bool force}) async {
+    if (!mounted) return;
+    if (!_engineInfo.ytDlpAvailable || force) {
+      setState(() {
+        _enginePreparing = true;
+        _engineStartupMessage = 'Checking installed media tools…';
+        _engineStartupProgress = null;
+      });
+    }
     try {
       final info = Platform.isAndroid
-          ? await _readAndroidEngineInfo()
+          ? await _readAndroidEngineInfo(force: force)
           : await _readDesktopEngineInfo();
       if (mounted) {
-        setState(() => _engineInfo = info);
+        setState(() {
+          _engineInfo = info;
+          _enginePreparing = false;
+        });
       }
     } on Object catch (error) {
       if (mounted) {
         setState(() {
+          _enginePreparing = false;
           _engineInfo = EngineInfo(
             platformLabel: _platformLabel(),
             status: 'Engine error',
@@ -1083,9 +1134,11 @@ class _DownloaderPageState extends State<DownloaderPage> {
     return done / _queueItems.length;
   }
 
-  Future<EngineInfo> _readAndroidEngineInfo() async {
+  Future<EngineInfo> _readAndroidEngineInfo({required bool force}) async {
     final info = await _androidDownloaderChannel
-        .invokeMethod<Map<dynamic, dynamic>>('getEngineStatus');
+        .invokeMethod<Map<dynamic, dynamic>>('getEngineStatus', {
+          'force': force,
+        });
     return EngineInfo.fromAndroid(info);
   }
 
@@ -2620,6 +2673,20 @@ class _DownloaderPageState extends State<DownloaderPage> {
   }
 
   Future<dynamic> _handleAndroidMethodCall(MethodCall call) async {
+    if (call.method == 'engineStartupProgress') {
+      if (mounted && _enginePreparing) {
+        final data = Map<dynamic, dynamic>.from(call.arguments as Map);
+        final progress = data['progress'];
+        setState(() {
+          _engineStartupMessage =
+              data['message']?.toString() ?? 'Preparing engine…';
+          _engineStartupProgress = progress is num
+              ? progress.toDouble().clamp(0.0, 1.0).toDouble()
+              : null;
+        });
+      }
+      return null;
+    }
     if (call.method == 'sharedContentReceived') {
       await _handleSharedContent(
         Map<dynamic, dynamic>.from(call.arguments as Map),
@@ -3604,7 +3671,7 @@ class _DownloaderPageState extends State<DownloaderPage> {
                   : _rewardedAdLoading
                   ? 'Loading'
                   : 'Hide ads',
-              onPressed: _adsHidden || _rewardedAdLoading
+              onPressed: !_adsSdkReady || _adsHidden || _rewardedAdLoading
                   ? null
                   : _showRewardedAdForAdRemoval,
               icon: Icon(
@@ -3641,6 +3708,11 @@ class _DownloaderPageState extends State<DownloaderPage> {
                 child: ListView(
                   padding: EdgeInsets.all(isWide ? 32 : 16),
                   children: [
+                    if (Platform.isAndroid && _enginePreparing)
+                      EngineStartupPanel(
+                        message: _engineStartupMessage,
+                        progress: _engineStartupProgress,
+                      ),
                     TextField(
                       key: const ValueKey('urlInput'),
                       controller: _urlController,
@@ -3803,7 +3875,9 @@ class _DownloaderPageState extends State<DownloaderPage> {
                         children: [
                           _EngineStatusPanel(
                             info: _engineInfo,
-                            onRefresh: _isRunning ? null : _refreshEngineStatus,
+                            onRefresh: _isRunning || _enginePreparing
+                                ? null
+                                : () => _refreshEngineStatus(force: true),
                           ),
                           const SizedBox(height: 12),
                           _FolderPanel(
